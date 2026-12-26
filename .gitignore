@@ -1,0 +1,10 @@
+target/
+# PhotoRec buraya açılır, depoya konmaz
+tools/
+dev/bin/
+.venv/
+eski-python/
+__pycache__/
+*.img
+*.img.map.json
+*.vhd

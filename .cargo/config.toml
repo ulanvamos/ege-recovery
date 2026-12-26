@@ -1,0 +1,4 @@
+# The bundled MinGW linker fails on paths with letters such as "ı" (user folders).
+# rust-lld ships with Rust and handles them. GitHub builds use MSVC and ignore this.
+[target.x86_64-pc-windows-gnu]
+rustflags = ["-C", "linker=rust-lld", "-C", "linker-flavor=ld.lld"]
