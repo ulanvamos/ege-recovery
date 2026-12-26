@@ -124,20 +124,24 @@ pub fn scan(source: &Source, start: u64, watch: &Watch) -> Result<(Vec<DeletedFi
         let clusters = fs.chain(u32_at(raw, 20), size.div_ceil(cluster) as usize);
         fs.bitmap = read(&fs, &clusters, size);
     }
-    let mut stack = vec![(root_data, String::new())];
+    let mut stack = vec![(root_data, String::new(), false)];
     let (mut files, mut seen) = (Vec::new(), HashSet::new());
     let mut complete = !fs.bitmap.is_empty();
-    while let Some((data, folder)) = stack.pop() {
+    while let Some((data, folder, inside_deleted)) = stack.pop() {
         if source.is_gone() || (watch.stopped)() {
             complete = false;
             break;
         }
-        for entry in entries(&data) {
+        for mut entry in entries(&data) {
+            // Windows may delete a folder without ever marking the files inside it.
+            entry.deleted |= inside_deleted;
             if entry.folder {
                 let path = if folder.is_empty() { entry.name.clone() } else { format!("{folder}/{}", entry.name) };
-                if folder.matches('/').count() < 64 && seen.insert(entry.first) && (!entry.deleted || fs.free(entry.first)) {
+                // The old entry of a moved folder points at a place that is still in use.
+                let usable = !entry.deleted || fs.free(entry.first);
+                if usable && folder.matches('/').count() < 64 && seen.insert(entry.first) {
                     let size = entry.size.min(256 << 20);
-                    stack.push((read(&fs, &fs.clusters(&entry), size), path));
+                    stack.push((read(&fs, &fs.clusters(&entry), size), path, entry.deleted));
                 }
             } else if entry.deleted && entry.size > 0 {
                 files.push(DeletedFile {

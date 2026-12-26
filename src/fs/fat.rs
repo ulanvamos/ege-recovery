@@ -64,6 +64,8 @@ struct Entry {
     name: String,
     folder: bool,
     deleted: bool,
+    /// The entry itself was never marked, only a folder above it was deleted.
+    unmarked: bool,
     first: u32,
     size: u64,
     modified: i64,
@@ -135,6 +137,7 @@ fn entries(data: &[u8], wide: bool) -> Vec<Entry> {
             name: long_name(&parts, raw, deleted).unwrap_or_else(|| short_name(raw, deleted)),
             folder: raw[11] & 0x10 != 0,
             deleted,
+            unmarked: !deleted,
             first: high << 16 | u16_at(raw, 26) as u32,
             size: u32_at(raw, 28) as u64,
             modified: dos_time(u16_at(raw, 24), u16_at(raw, 22)),
@@ -147,7 +150,7 @@ fn entries(data: &[u8], wide: bool) -> Vec<Entry> {
 /// Try the possible values and keep the one where the content fits the file type.
 fn find_start(source: &Source, fat: &Fat, entry: &Entry, folder_cluster: u32) -> (u32, bool) {
     let fits = |c: u32| header_matches(&entry.name, &source.read(fat.offset(c), 1024));
-    if fat.bits != 32 || entry.first >> 16 != 0 || fat.end >> 16 == 0 {
+    if entry.unmarked || fat.bits != 32 || entry.first >> 16 != 0 || fat.end >> 16 == 0 {
         return (entry.first, true);
     }
     if fat.free(entry.first) && fits(entry.first) == Some(true) {
@@ -193,11 +196,22 @@ fn deleted_file(source: &Source, fat: &Fat, entry: Entry, folder: String, folder
     file
 }
 
+/// Every folder starts with an entry "." that holds its own position, which also gives
+/// back the half that Windows clears on FAT32.
+fn folder_start(source: &Source, fat: &Fat, first: u32) -> Option<u32> {
+    let highs = if fat.bits == 32 && first >> 16 == 0 { 0..=fat.end >> 16 } else { 0..=0 };
+    highs.map(|high| high << 16 | first).find(|&c| {
+        let own = |e: &[u8]| (u16_at(e, 20) as u32) << 16 | u16_at(e, 26) as u32;
+        // Usually the very first entry; some devices write a long name in front of it.
+        fat.free(c)
+            && source.read(fat.offset(c), 96).as_chunks::<32>().0.iter().any(|e| {
+                e.starts_with(b".          ") && (if fat.bits == 32 { own(e) } else { own(e) & 0xFFFF }) == c
+            })
+    })
+}
+
 fn deleted_folder(source: &Source, fat: &Fat, first: u32) -> Vec<u8> {
     let mut data = Vec::new();
-    if !fat.free(first) || !source.read(fat.offset(first), 32).starts_with(b".          ") {
-        return data;
-    }
     for c in (first..fat.end).filter(|&c| fat.free(c)).take(256) {
         let part = source.read(fat.offset(c), fat.cluster as usize);
         let plausible = part.as_chunks::<32>().0.iter().take(4).all(|e| e[0] == 0 || (e[0] >= 0x20 || e[0] < 0x15) && e[11] & 0xC0 == 0);
@@ -236,24 +250,24 @@ pub fn scan(source: &Source, start: u64, watch: &Watch) -> Result<(Vec<DeletedFi
     };
     let root_cluster = u32_at(&boot, 44);
     let root_data = if bits == 32 { read_chain(root_cluster) } else { source.read(root, (root_entries * 32) as usize) };
-    let mut stack = vec![(root_data, String::new(), root_cluster)];
+    let mut stack = vec![(root_data, String::new(), root_cluster, false)];
     let (mut files, mut seen) = (Vec::new(), HashSet::new());
     let mut complete = true;
-    while let Some((data, folder, folder_cluster)) = stack.pop() {
+    while let Some((data, folder, folder_cluster, inside_deleted)) = stack.pop() {
         if source.is_gone() || (watch.stopped)() {
             complete = false;
             break;
         }
-        for entry in entries(&data, bits == 32) {
+        for mut entry in entries(&data, bits == 32) {
+            // Windows may delete a folder without ever marking the files inside it.
+            entry.deleted |= inside_deleted;
             let path = if folder.is_empty() { entry.name.clone() } else { format!("{folder}/{}", entry.name) };
             if entry.folder {
-                if folder.matches('/').count() < 64 && seen.insert(entry.first) {
-                    let inside = if entry.deleted {
-                        deleted_folder(source, &fat, entry.first)
-                    } else {
-                        read_chain(entry.first)
-                    };
-                    stack.push((inside, path, entry.first));
+                // The old entry of a moved folder points at a place that is still in use.
+                let first = if entry.deleted { folder_start(source, &fat, entry.first) } else { Some(entry.first) };
+                if let Some(first) = first.filter(|&f| folder.matches('/').count() < 64 && seen.insert(f)) {
+                    let inside = if entry.deleted { deleted_folder(source, &fat, first) } else { read_chain(first) };
+                    stack.push((inside, path, first, entry.deleted));
                 }
             } else if entry.deleted && entry.size > 0 {
                 files.push(deleted_file(source, &fat, entry, folder.clone(), folder_cluster));

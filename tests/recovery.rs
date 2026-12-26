@@ -310,3 +310,95 @@ fn photos_are_found_again_after_windows_deletes_on_fat32() {
     assert!(named(&found, "Uzaktaki fotoğraf.jpg").read(&source, 0, 1 << 20) == jpg(21));
     assert!(matches!(named(&found, "Kayıp fotoğraf.jpg").chance, Chance::Overwritten | Chance::Erased));
 }
+
+fn number(disk: &[u8], at: usize, width: usize) -> usize {
+    disk[at..at + width].iter().rev().fold(0, |n, &b| n << 8 | b as usize)
+}
+
+/// Delete a folder the way Windows does: only its own entry is marked, the files inside keep
+/// looking alive, and all their space is released.
+#[test]
+fn files_inside_a_deleted_fat_folder_come_back() {
+    for (kind, size) in [(fatfs::FatType::Fat16, 32), (fatfs::FatType::Fat32, 80)] {
+        let mut disk = std::io::Cursor::new(vec![0u8; size << 20]);
+        let mut options = fatfs::FormatVolumeOptions::new().fat_type(kind);
+        if kind == fatfs::FatType::Fat32 {
+            options = options.bytes_per_cluster(512);
+        }
+        fatfs::format_volume(&mut disk, options).unwrap();
+        {
+            use std::io::Write;
+            let fs = fatfs::FileSystem::new(&mut disk, fatfs::FsOptions::new()).unwrap();
+            let root = fs.root_dir();
+            if kind == fatfs::FatType::Fat32 {
+                root.create_file("dolgu.bin").unwrap().write_all(&noise(3, 40 << 20)).unwrap();
+            }
+            root.create_dir("Tatil Klasörü").unwrap();
+            root.create_dir("Tatil Klasörü/Alt").unwrap();
+            root.create_file("Tatil Klasörü/Deniz.jpg").unwrap().write_all(&jpg(31)).unwrap();
+            root.create_file("Tatil Klasörü/Alt/Şelale.png").unwrap().write_all(&png(32)).unwrap();
+        }
+        let mut disk = disk.into_inner();
+        let wide = kind == fatfs::FatType::Fat32;
+        let (width, table) = (if wide { 4 } else { 2 }, number(&disk, 14, 2) * 512);
+        let table_size = number(&disk, if wide { 36 } else { 22 }, if wide { 4 } else { 2 }) * 512;
+        let find = |name: &[u8]| disk.windows(name.len()).step_by(32).position(|w| w == name).unwrap() * 32;
+        let folder = (0..disk.len()).step_by(32).find(|&i| disk[i + 11] == 0x10 && disk[i..].starts_with(b"TATILK")).unwrap();
+        let entries = [folder, find(b"ALT        "), find(b"DENIZ   JPG"),
+            (0..disk.len()).step_by(32).find(|&i| &disk[i + 8..i + 11] == b"PNG" && disk[i + 11] != 0x0F).unwrap()];
+        for at in entries {
+            let mut cluster = number(&disk, at + 26, 2) | if wide { number(&disk, at + 20, 2) << 16 } else { 0 };
+            assert!(!wide || cluster > 65535);
+            while cluster >= 2 && cluster < if wide { 0x0FFF_FFF8 } else { 0xFFF8 } {
+                let slot = table + cluster * width;
+                let next = number(&disk, slot, width) & 0x0FFF_FFFF;
+                for copy in 0..number(&disk, 16, 1) {
+                    disk[slot + copy * table_size..][..width].fill(0);
+                }
+                cluster = next;
+            }
+        }
+        disk[folder] = 0xE5;
+        disk[folder + 20..folder + 22].fill(0);
+        let mut part = folder - 32;
+        while disk[part + 11] == 0x0F {
+            disk[part] = 0xE5;
+            part -= 32;
+        }
+        let source = Fake::healthy(disk);
+        let found = scan(&source);
+        let photo = named(&found, "Deniz.jpg");
+        assert_eq!((photo.folder.as_str(), photo.chance), ("Tatil Klasörü", Chance::Likely));
+        assert!(photo.read(&source, 0, 1 << 20) == jpg(31));
+        let inner = named(&found, "Şelale.png");
+        assert_eq!(inner.folder, "Tatil Klasörü/Alt");
+        assert!(inner.read(&source, 0, 1 << 20) == png(32));
+    }
+}
+
+#[test]
+fn files_inside_a_deleted_exfat_folder_come_back() {
+    let mut disk = exfat_disk(&[("Deniz.jpg", jpg(33), true), ("Şelale.png", png(34), false)]);
+    let place = |cluster: usize| 256 * 512 + (cluster - 2) * CLUSTER;
+    // Move the entries into a folder of their own and make them look alive.
+    let mut inside = disk[place(3) + 32..place(3) + CLUSTER].to_vec();
+    inside.chunks_mut(32).filter(|e| e[0] != 0).for_each(|e| e[0] |= 0x80);
+    disk[place(900)..place(900) + inside.len()].copy_from_slice(&inside);
+    let mut entries = vec![0u8; CLUSTER - 32];
+    entries[0] = 0x05;
+    entries[1] = 2;
+    entries[4] = 0x10;
+    entries[32] = 0x40;
+    entries[33] = 3;
+    entries[35] = 5;
+    entries[32 + 20..32 + 24].copy_from_slice(&900u32.to_le_bytes());
+    entries[32 + 24..32 + 32].copy_from_slice(&(CLUSTER as u64).to_le_bytes());
+    entries[64] = 0x41;
+    "Tatil".encode_utf16().enumerate().for_each(|(i, u)| entries[66 + i * 2..68 + i * 2].copy_from_slice(&u.to_le_bytes()));
+    disk[place(3) + 32..place(3) + CLUSTER].copy_from_slice(&entries);
+    let source = Fake::healthy(disk);
+    let found = scan(&source);
+    assert_eq!(named(&found, "Deniz.jpg").folder, "Tatil");
+    assert!(named(&found, "Deniz.jpg").read(&source, 0, 1 << 20) == jpg(33));
+    assert!(named(&found, "Şelale.png").read(&source, 0, 1 << 20) == png(34));
+}
